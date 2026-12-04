@@ -81,7 +81,8 @@ typedef struct DDGpuProfilingTraceArgs
     uint32_t     timeoutInMs;   /// Timeout value in milliseconds for the trace
     DDByteWriter writer;        /// Callbacks to receive trace data
 
-    void (*pPostBeginTraceCallback)(void* pUserdata); /// Callback to call after tracing has begun.
+    /// Called after the BeginTrace request attempt, even if it fails; does not confirm driver capture has started.
+    void (*pPostBeginTraceCallback)(void* pUserdata);
     void* pPostBeginTraceUserdata;                        /// Userdata to call pPostBeginTraceCallback with.
 
     DDGpuProfilingConfig config; /// Config for trace
