@@ -28,3 +28,18 @@ High-level abstraction over `ddSocket` that exposes an asynchronous event notifi
 
 Foundation for module based tooling. Supports dynamically loading tool modules and provides streamlined access to the network for module implementations.
 
+### GPU profiling trace diagnostics
+
+Set `DDLoggerApi::SetLogLevel` to `DD_LOG_LVL_INFO` to see `[DDGpuProfiling]` trace-stage diagnostics.
+Messages include the client ID, input timeout and numeric capture configuration, parameter and BeginTrace request
+results, an aggregate EndTrace polling summary, successful header acquisition, transfer totals, writer results,
+abort requests, and the final ExecuteTrace result and stage. Polling is summarized once, not logged per attempt.
+
+A successful BeginTrace request does not confirm that the driver started capturing. `budgetExhausted` refers to
+the existing EndTrace polling budget, while `elapsedMs` measures wall-clock time with a monotonic clock.
+The input timeout is logged as supplied; zero is not reinterpreted as an unlimited wait.
+Transfer totals count chunks and bytes received by the writer callback, including a chunk the writer rejects.
+The normal sentinel/EndOfStream conversion is logged separately from the final result; diagnostics do not
+change existing result or abort semantics. Connection state is a snapshot, not a disconnect reason.
+`headerStatus=unconfirmed` means EndTrace did not return a successful header; its API does not expose
+whether a failed call received a header carrying an error or failed before receiving one.

@@ -17,6 +17,9 @@ struct TraceTransferContext
 {
     const DDGpuProfilingTraceArgs* pConfig; /// Pointer to the config structure for this trace
     bool abortRequested;                    /// Indicates if the application has requested that we abort the trace
+    uint32_t chunksReceived;
+    uint64_t bytesReceived;
+    DD_RESULT firstWriteFailure;
 };
 
 namespace
@@ -79,9 +82,16 @@ void RGPChunkFunc(const DevDriver::RGPProtocol::TraceDataChunk* pChunk, void* pU
     DD_ASSERT(IsValidDDByteWriter(&pConfig->writer));
 
     // Abort trace if application returns non success from write callback
-    const bool abortRequested =
-        (pConfig->writer.pfnWriteBytes(pConfig->writer.pUserdata, pChunk->data, static_cast<size_t>(pChunk->dataSize)) !=
-         DD_RESULT_SUCCESS);
+    const DD_RESULT writeResult =
+        pConfig->writer.pfnWriteBytes(pConfig->writer.pUserdata, pChunk->data, static_cast<size_t>(pChunk->dataSize));
+    const bool abortRequested = (writeResult != DD_RESULT_SUCCESS);
+
+    ++pTransferContext->chunksReceived;
+    pTransferContext->bytesReceived += pChunk->dataSize;
+    if (abortRequested && (pTransferContext->firstWriteFailure == DD_RESULT_SUCCESS))
+    {
+        pTransferContext->firstWriteFailure = writeResult;
+    }
 
     pTransferContext->abortRequested = abortRequested;
 }
@@ -179,6 +189,10 @@ void GpuProfiling::SetRpcClientInfo(DDNetConnection ddNet)
 
 void GpuProfiling::ClearAfterRouterDisconnect()
 {
+    if ((m_pLogger != nullptr) && (m_net != DD_API_INVALID_HANDLE))
+    {
+        LOG_INFO("ClearAfterRouterDisconnect: clearing GPU profiling connection and clients.");
+    }
     m_net = DD_API_INVALID_HANDLE;
     m_clients.clear();
 }
@@ -277,6 +291,9 @@ void GpuProfiling::DisableTracing(DDConnectionId umdConnectionId)
     if (foundItr != m_clients.end())
     {
         pClient = foundItr->second;
+        LOG_INFO("DisableTracing client=%u executing=%u abortRequested=%u",
+                 umdConnectionId, static_cast<unsigned>(pClient->executing_trace.load()),
+                 static_cast<unsigned>(pClient->abort_trace.load()));
     }
 
     m_clientsMutex.Unlock();
@@ -307,6 +324,7 @@ DD_RESULT GpuProfiling::ExecuteTrace(DDConnectionId umdConnectionId, const DDGpu
 {
     Result  result = Result::Success;
     Client* pClient = nullptr;
+    const char* pStage = "validation";
 
     // Because client->rgpClient.EndTrace might take quite a long time, we don't want to hold the lock to the clients
     // for that time, otherwise no other profiling operations will be able to be performed. We set executing_trace
@@ -339,10 +357,19 @@ DD_RESULT GpuProfiling::ExecuteTrace(DDConnectionId umdConnectionId, const DDGpu
 
     if (result == Result::Success)
     {
+        LOG_INFO("ExecuteTrace client=%u timeoutMs=%u timerDuration=%u mode=%u preparationFrames=%u "
+                 "startIndex=%u stopIndex=%u memoryLimitMb=%u flags=0x%x protocolVersion=%u connected=%u",
+                 umdConnectionId, pArgs->timeoutInMs, pArgs->timerDuration,
+                 static_cast<unsigned>(pArgs->config.captureMode), pArgs->config.numPreparationFrames,
+                 pArgs->config.captureStartIndex, pArgs->config.captureStopIndex,
+                 pArgs->config.gpuMemoryLimitInMb, pArgs->config.flags.u32All,
+                 static_cast<unsigned>(pClient->rgpClient.GetSessionVersion()),
+                 static_cast<unsigned>(pClient->rgpClient.IsConnected()));
         TraceTransferContext transferContext = {};
 
-        transferContext.pConfig        = pArgs;
-        transferContext.abortRequested = false;
+        transferContext.pConfig           = pArgs;
+        transferContext.abortRequested    = false;
+        transferContext.firstWriteFailure = DD_RESULT_SUCCESS;
 
         RGPProtocol::BeginTraceInfo traceInfo = {};
         traceInfo.callbackInfo.chunkCallback  = &RGPChunkFunc;
@@ -353,7 +380,9 @@ DD_RESULT GpuProfiling::ExecuteTrace(DDConnectionId umdConnectionId, const DDGpu
         uint64 traceSizeInBytes = 0;
 
         // Send the latest copy of the trace parameters.
+        pStage = "parameters";
         result = UpdateTraceParameters(*pClient, &pArgs->config);
+        LOG_INFO("ExecuteTrace client=%u parameters result=%s", umdConnectionId, ResultToString(result));
 
         bool                                   changedClockMode  = false;
         DriverControlProtocol::DeviceClockMode previousClockMode = DriverControlProtocol::DeviceClockMode::Default;
@@ -375,7 +404,12 @@ DD_RESULT GpuProfiling::ExecuteTrace(DDConnectionId umdConnectionId, const DDGpu
 
         if (result == Result::Success)
         {
+            pStage = "begin-request";
             result = pClient->rgpClient.BeginTrace(traceInfo);
+            // BeginTrace sends a request; it does not confirm that the driver started capturing.
+            LOG_INFO("ExecuteTrace client=%u BeginTrace request result=%s connected=%u",
+                     umdConnectionId, ResultToString(result),
+                     static_cast<unsigned>(pClient->rgpClient.IsConnected()));
 
             if (pArgs->pPostBeginTraceCallback != nullptr)
             {
@@ -385,19 +419,40 @@ DD_RESULT GpuProfiling::ExecuteTrace(DDConnectionId umdConnectionId, const DDGpu
 
         if (result == Result::Success)
         {
+            pStage = "end-trace";
             pClient->abort_trace = false;
             result = Result::NotReady;
 
             uint32_t timeRemaining = pArgs->timeoutInMs;
             static constexpr uint32_t kMaxWaitTimeMs = 200;
+            uint32_t pollCount = 0;
+            uint32_t notReadyCount = 0;
+            LOG_INFO("ExecuteTrace client=%u EndTrace polling timeoutMs=%u maxPollMs=%u",
+                     umdConnectionId, pArgs->timeoutInMs, kMaxWaitTimeMs);
+            const auto pollStart = std::chrono::steady_clock::now();
 
             while ((result == Result::NotReady) && (timeRemaining > 0) && (!pClient->abort_trace))
             {
                 uint32_t attemptTimeout = timeRemaining >= kMaxWaitTimeMs ? kMaxWaitTimeMs : timeRemaining;
                 result = pClient->rgpClient.EndTrace(&numChunks, &traceSizeInBytes, attemptTimeout);
+                ++pollCount;
+                notReadyCount += (result == Result::NotReady) ? 1 : 0;
 
                 timeRemaining -= attemptTimeout;
             }
+
+            const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - pollStart).count();
+            LOG_INFO("ExecuteTrace client=%u EndTrace result=%s polls=%u notReadyPolls=%u elapsedMs=%lld "
+                     "budgetExhausted=%u abortRequested=%u connected=%u",
+                     umdConnectionId, ResultToString(result), pollCount, notReadyCount,
+                     static_cast<long long>(elapsedMs),
+                     static_cast<unsigned>((result == Result::NotReady) && (timeRemaining == 0)),
+                     static_cast<unsigned>(pClient->abort_trace.load()),
+                     static_cast<unsigned>(pClient->rgpClient.IsConnected()));
+            LOG_INFO("ExecuteTrace client=%u headerStatus=%s chunks=%u bytes=%llu",
+                     umdConnectionId, (result == Result::Success) ? "success" : "unconfirmed", numChunks,
+                     static_cast<unsigned long long>(traceSizeInBytes));
         }
 
         if (changedClockMode)
@@ -416,15 +471,20 @@ DD_RESULT GpuProfiling::ExecuteTrace(DDConnectionId umdConnectionId, const DDGpu
 
         if (result == Result::Success)
         {
+            pStage = "writer-begin";
             const auto traceSizeInBytesSizeT = static_cast<size_t>(traceSizeInBytes);
+            const DD_RESULT writerBeginResult = pArgs->writer.pfnBegin(pArgs->writer.pUserdata, &traceSizeInBytesSizeT);
             const bool abortRequested =
-                (pArgs->writer.pfnBegin(pArgs->writer.pUserdata, &traceSizeInBytesSizeT) != DD_RESULT_SUCCESS) ||
-                pClient->abort_trace;
+                (writerBeginResult != DD_RESULT_SUCCESS) || pClient->abort_trace;
+            LOG_INFO("ExecuteTrace client=%u writerBegin result=%u abortRequested=%u",
+                     umdConnectionId, writerBeginResult, static_cast<unsigned>(pClient->abort_trace.load()));
 
             // If the application returns false from their callback, we should abort the transfer.
             if (abortRequested)
             {
                 result = pClient->rgpClient.AbortTrace();
+                LOG_INFO("ExecuteTrace client=%u AbortTrace stage=%s result=%s",
+                         umdConnectionId, pStage, ResultToString(result));
 
                 if (result == Result::Success)
                 {
@@ -435,6 +495,7 @@ DD_RESULT GpuProfiling::ExecuteTrace(DDConnectionId umdConnectionId, const DDGpu
 
         if (result == Result::Success)
         {
+            pStage = "chunks";
             // Read chunks until we hit the end of the stream.
             do
             {
@@ -447,6 +508,10 @@ DD_RESULT GpuProfiling::ExecuteTrace(DDConnectionId umdConnectionId, const DDGpu
                     if (transferContext.abortRequested || pClient->abort_trace)
                     {
                         result = pClient->rgpClient.AbortTrace();
+                        LOG_INFO("ExecuteTrace client=%u AbortTrace stage=%s writerAbort=%u "
+                                 "abortRequested=%u result=%s",
+                                 umdConnectionId, pStage, static_cast<unsigned>(transferContext.abortRequested),
+                                 static_cast<unsigned>(pClient->abort_trace.load()), ResultToString(result));
 
                         if (result == Result::Success)
                         {
@@ -457,8 +522,16 @@ DD_RESULT GpuProfiling::ExecuteTrace(DDConnectionId umdConnectionId, const DDGpu
 
             } while (result == Result::Success);
 
+            LOG_INFO("ExecuteTrace client=%u chunkRead result=%s chunksReceived=%u bytesReceived=%llu "
+                     "firstWriteFailure=%u abortRequested=%u connected=%u",
+                     umdConnectionId, ResultToString(result), transferContext.chunksReceived,
+                     static_cast<unsigned long long>(transferContext.bytesReceived),
+                     transferContext.firstWriteFailure, static_cast<unsigned>(pClient->abort_trace.load()),
+                     static_cast<unsigned>(pClient->rgpClient.IsConnected()));
             if (result == Result::EndOfStream)
             {
+                LOG_INFO("ExecuteTrace client=%u EndOfStream (protocol sentinel) converted to Success",
+                         umdConnectionId);
                 result = Result::Success;
             }
         }
@@ -473,7 +546,10 @@ DD_RESULT GpuProfiling::ExecuteTrace(DDConnectionId umdConnectionId, const DDGpu
         pClient->executing_trace = false;
     }
 
-    return DevDriverToDDResult(result);
+    const DD_RESULT ddResult = DevDriverToDDResult(result);
+    LOG_INFO("ExecuteTrace client=%u finalStage=%s result=%s DD_RESULT=%u",
+             umdConnectionId, pStage, ResultToString(result), ddResult);
+    return ddResult;
 }
 
 void GpuProfiling::AbortTrace(DDConnectionId umdConnectionId)
@@ -482,7 +558,13 @@ void GpuProfiling::AbortTrace(DDConnectionId umdConnectionId)
     auto foundItr = m_clients.find(umdConnectionId);
     if (foundItr != m_clients.end())
     {
+        LOG_INFO("AbortTrace requested client=%u executing=%u",
+                 umdConnectionId, static_cast<unsigned>(foundItr->second->executing_trace.load()));
         foundItr->second->abort_trace = true;
+    }
+    else
+    {
+        LOG_INFO("AbortTrace requested client=%u clientNotFound=1", umdConnectionId);
     }
 }
 
