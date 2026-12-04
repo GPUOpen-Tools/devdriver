@@ -192,7 +192,16 @@ namespace DevDriver
                 if ((pSrcClientInfo == nullptr) &
                     (static_cast<SystemMessage>(messageHeader.messageId) != SystemMessage::ClientDisconnected))
                 {
-                    AddClient(srcClientId, messageContext.connectionInfo, false);
+                    {
+                        std::lock_guard<std::mutex> transportLock(m_transportMutex);
+                        AddClient(srcClientId, messageContext.connectionInfo, false);
+                    }
+                    pSrcClientInfo = FindClientById(srcClientId);
+                    if (pSrcClientInfo == nullptr)
+                    {
+                        DD_PRINT(LogLevel::Warn, "[RouterCore] Could not discover client %u", srcClientId);
+                        return;
+                    }
 
                     queryClientInfo = true;
                 }
